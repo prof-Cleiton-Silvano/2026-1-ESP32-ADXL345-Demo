@@ -3,7 +3,7 @@
 #include <WiFi.h>
 #include <Wire.h>
 
-namespace {
+namespace app {
 
 constexpr char kApSsid[] = "ADXL345-Lab";
 constexpr char kApPassword[] = "vibracoes123";
@@ -416,7 +416,7 @@ void printBootInfo() {
   Serial.printf("Sensor ADXL345: %s\n", sensorReady ? "detectado" : "nao detectado");
 }
 
-void setup() {
+void setupApp() {
   Serial.begin(115200);
   delay(1200);
 
@@ -428,7 +428,7 @@ void setup() {
   printBootInfo();
 }
 
-void loop() {
+void loopApp() {
   server.handleClient();
 
   const unsigned long now = millis();
@@ -449,4 +449,12 @@ void loop() {
   }
 }
 
-}  // namespace
+}  // namespace app
+
+void setup() {
+  app::setupApp();
+}
+
+void loop() {
+  app::loopApp();
+}
