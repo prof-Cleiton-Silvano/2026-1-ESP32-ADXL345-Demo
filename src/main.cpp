@@ -10,7 +10,8 @@ constexpr char kApPassword[] = "vibracoes123";
 
 constexpr uint8_t kI2cSdaPin = 8;
 constexpr uint8_t kI2cSclPin = 9;
-constexpr uint8_t kAdxl345Address = 0x53;
+constexpr uint8_t kAdxl345PrimaryAddress = 0x53;
+constexpr uint8_t kAdxl345AlternateAddress = 0x1D;
 
 constexpr uint8_t kRegisterDeviceId = 0x00;
 constexpr uint8_t kRegisterPowerCtl = 0x2D;
@@ -22,6 +23,7 @@ constexpr uint8_t kExpectedDeviceId = 0xE5;
 constexpr float kScaleGsPerLsb = 0.0039f;
 constexpr size_t kBufferSize = 180;
 constexpr unsigned long kSamplePeriodMs = 20;
+constexpr unsigned long kSensorRetryPeriodMs = 2000;
 
 struct Sample {
   uint32_t timeMs;
@@ -36,6 +38,10 @@ size_t sampleCount = 0;
 size_t nextSampleIndex = 0;
 unsigned long lastSampleMs = 0;
 bool sensorReady = false;
+unsigned long lastSensorRetryMs = 0;
+
+void logBootStep(const __FlashStringHelper* message);
+void printI2cScan();
 
 const char kIndexHtml[] PROGMEM = R"HTML(
 <!DOCTYPE html>
@@ -280,28 +286,77 @@ const char kIndexHtml[] PROGMEM = R"HTML(
 class Adxl345 {
  public:
   bool begin() {
-    const uint8_t deviceId = readRegister(kRegisterDeviceId);
-    if (deviceId != kExpectedDeviceId) {
+    address_ = 0;
+    Serial.println("Procurando ADXL345...");
+    Serial.flush();
+
+    const uint8_t candidates[] = {kAdxl345PrimaryAddress, kAdxl345AlternateAddress};
+    for (const uint8_t candidate : candidates) {
+      Serial.print("Testando 0x");
+      Serial.print(candidate, HEX);
+      Serial.print("... ");
+      Serial.flush();
+
+      const uint8_t deviceId = readRegister(candidate, kRegisterDeviceId);
+      Serial.print("ID=0x");
+      Serial.println(deviceId, HEX);
+      Serial.flush();
+
+      if (deviceId == kExpectedDeviceId) {
+        address_ = candidate;
+        Serial.println("ADXL345 ENCONTRADO!");
+        Serial.flush();
+        break;
+      }
+    }
+
+    if (address_ == 0) {
+      Serial.println("ERRO: Sensor nao encontrado");
+      Serial.println("Verifique conexoes I2C e alimentacao");
+      Serial.flush();
       return false;
     }
 
-    writeRegister(kRegisterPowerCtl, 0x00);
-    writeRegister(kRegisterDataFormat, 0x08);
-    writeRegister(kRegisterBwRate, 0x0A);
-    writeRegister(kRegisterPowerCtl, 0x08);
+    Serial.println("Configurando sensor...");
+    Serial.flush();
+
+    if (!writeRegister(address_, kRegisterPowerCtl, 0x00, "POWER_CTL standby")) {
+      return false;
+    }
+    if (!writeRegister(address_, kRegisterDataFormat, 0x08, "DATA_FORMAT full-res")) {
+      return false;
+    }
+    if (!writeRegister(address_, kRegisterBwRate, 0x0A, "BW_RATE 100 Hz")) {
+      return false;
+    }
+    if (!writeRegister(address_, kRegisterPowerCtl, 0x08, "POWER_CTL measure")) {
+      return false;
+    }
+
+    Serial.println("Sensor configurado!");
+    Serial.flush();
     return true;
   }
 
   bool readAcceleration(float& x, float& y, float& z) {
-    Wire.beginTransmission(kAdxl345Address);
+    if (address_ == 0) {
+      return false;
+    }
+
+    Wire.beginTransmission(address_);
     Wire.write(kRegisterDataX0);
-    if (Wire.endTransmission(false) != 0) {
+    const uint8_t txStatus = Wire.endTransmission(true);
+    if (txStatus != 0) {
+      Serial.printf("Falha I2C ao selecionar DATA_X0 em 0x%02X, erro=%u\n", address_, txStatus);
       return false;
     }
 
     const uint8_t bytesRequested = 6;
-    const uint8_t bytesRead = Wire.requestFrom(kAdxl345Address, bytesRequested);
+    const uint8_t bytesRead = Wire.requestFrom(
+        static_cast<uint8_t>(address_), static_cast<uint8_t>(bytesRequested), static_cast<uint8_t>(true));
     if (bytesRead != bytesRequested) {
+      Serial.printf("Leitura incompleta do ADXL345 em 0x%02X: esperado=%u recebido=%u\n", address_, bytesRequested,
+                    bytesRead);
       return false;
     }
 
@@ -315,25 +370,53 @@ class Adxl345 {
     return true;
   }
 
+  uint8_t address() const { return address_; }
+
  private:
-  static void writeRegister(uint8_t reg, uint8_t value) {
-    Wire.beginTransmission(kAdxl345Address);
+  static bool writeRegister(uint8_t address, uint8_t reg, uint8_t value, const char* label) {
+    Wire.beginTransmission(address);
     Wire.write(reg);
     Wire.write(value);
-    Wire.endTransmission();
+    const uint8_t status = Wire.endTransmission();
+    if (status != 0) {
+      Serial.print("ERRO escrita I2C: ");
+      Serial.print(label);
+      Serial.print(" erro=");
+      Serial.println(status);
+      Serial.flush();
+      return false;
+    }
+    return true;
   }
 
-  static uint8_t readRegister(uint8_t reg) {
-    Wire.beginTransmission(kAdxl345Address);
+  static uint8_t readRegister(uint8_t address, uint8_t reg) {
+    Wire.beginTransmission(address);
     Wire.write(reg);
-    if (Wire.endTransmission(false) != 0) {
+    const uint8_t txStatus = Wire.endTransmission(true);
+    if (txStatus != 0) {
+      Serial.print(F("DEBUG I2C readRegister: erro ao enviar reg 0x"));
+      Serial.print(reg, HEX);
+      Serial.print(F(" para endereco 0x"));
+      Serial.print(address, HEX);
+      Serial.print(F(" status="));
+      Serial.println(txStatus);
       return 0;
     }
-    if (Wire.requestFrom(kAdxl345Address, static_cast<uint8_t>(1)) != 1) {
+    const uint8_t bytesRead =
+        Wire.requestFrom(static_cast<uint8_t>(address), static_cast<uint8_t>(1), static_cast<uint8_t>(true));
+    if (bytesRead != 1) {
+      Serial.print(F("DEBUG I2C readRegister: leitura incompleta em 0x"));
+      Serial.print(address, HEX);
+      Serial.print(F(" reg 0x"));
+      Serial.print(reg, HEX);
+      Serial.print(F(" bytes="));
+      Serial.println(bytesRead);
       return 0;
     }
     return Wire.read();
   }
+
+  uint8_t address_ = 0;
 };
 
 Adxl345 accelerometer;
@@ -407,25 +490,130 @@ void configureServer() {
 }
 
 void printBootInfo() {
+  Serial.println("\n--- SISTEMA PRONTO ---");
+  Serial.print("WiFi SSID: ");
+  Serial.println(kApSsid);
+  Serial.print("Senha: ");
+  Serial.println(kApPassword);
+  Serial.print("IP: ");
+  Serial.println(WiFi.softAPIP().toString().c_str());
+  Serial.println("Acesse: http://192.168.4.1");
   Serial.println();
-  Serial.println(F("=== Projeto didatico ADXL345 + ESP32-S3 ==="));
-  Serial.printf("Ponto de acesso: %s\n", kApSsid);
-  Serial.printf("Senha Wi-Fi: %s\n", kApPassword);
-  Serial.printf("IP do ESP32-S3: %s\n", WiFi.softAPIP().toString().c_str());
-  Serial.printf("I2C SDA: GPIO %u | SCL: GPIO %u\n", kI2cSdaPin, kI2cSclPin);
-  Serial.printf("Sensor ADXL345: %s\n", sensorReady ? "detectado" : "nao detectado");
+  Serial.print("I2C: SDA=GPIO");
+  Serial.print(kI2cSdaPin);
+  Serial.print(" SCL=GPIO");
+  Serial.println(kI2cSclPin);
+  Serial.println();
+  Serial.print("Sensor ADXL345: ");
+  if (sensorReady) {
+    Serial.print("CONECTADO em 0x");
+    Serial.println(accelerometer.address(), HEX);
+  } else {
+    Serial.println("NAO DETECTADO");
+  }
+  Serial.println("----------------------");
+  Serial.flush();
+}
+
+void logBootStep(const __FlashStringHelper* message) {
+  Serial.println(message);
+  Serial.flush();
+}
+
+void printI2cScan() {
+  Serial.println("--- SCAN I2C ---");
+  Serial.flush();
+
+  uint8_t foundCount = 0;
+  for (uint8_t address = 1; address < 127; ++address) {
+    Wire.beginTransmission(address);
+    const uint8_t error = Wire.endTransmission();
+
+    if (error == 0) {
+      Serial.print("Dispositivo em 0x");
+      if (address < 16) Serial.print("0");
+      Serial.print(address, HEX);
+      if (address == 0x53 || address == 0x1D) {
+        Serial.print(" <- ADXL345!");
+      }
+      Serial.println();
+      Serial.flush();
+      foundCount++;
+    }
+  }
+
+  if (foundCount == 0) {
+    Serial.println("NENHUM dispositivo I2C encontrado!");
+    Serial.println("Verifique:");
+    Serial.println("- SDA no GPIO 8");
+    Serial.println("- SCL no GPIO 9");
+    Serial.println("- VCC e GND");
+  } else {
+    Serial.print("Total: ");
+    Serial.print(foundCount);
+    Serial.println(" dispositivo(s)");
+  }
+  Serial.println("----------------");
+  Serial.flush();
 }
 
 void setupApp() {
-  Serial.begin(115200);
-  delay(1200);
+  Serial.println("1. Iniciando setupApp");
+  Serial.flush();
+
+  Serial.println("2. Configurando I2C...");
+  Serial.flush();
 
   Wire.begin(kI2cSdaPin, kI2cSclPin);
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
+
+  Serial.println("3. I2C configurado");
+  Serial.flush();
+
+  Serial.println("4. Iniciando scan I2C...");
+  Serial.flush();
+
+  printI2cScan();
+
+  Serial.println("5. Scan concluido");
+  Serial.flush();
+
+  Serial.println("6. Inicializando ADXL345...");
+  Serial.flush();
+
   sensorReady = accelerometer.begin();
 
+  Serial.println("7. ADXL345 inicializado");
+  Serial.flush();
+
+  Serial.println("8. Configurando WiFi AP...");
+  Serial.flush();
+
   configureAccessPoint();
+
+  Serial.println("9. WiFi AP configurado");
+  Serial.flush();
+
+  Serial.println("10. Iniciando servidor HTTP...");
+  Serial.flush();
+
   configureServer();
+
+  Serial.println("11. Servidor HTTP iniciado");
+  Serial.flush();
+
   printBootInfo();
+
+  Serial.println("--- DEBUG SENSOR (boot) ---");
+  Serial.print("sensorReady: ");
+  Serial.println(sensorReady ? F("true") : F("false"));
+  Serial.print("Endereco atual: 0x");
+  Serial.println(accelerometer.address(), HEX);
+  Serial.println("---------------------------");
+
+  Serial.println("12. Setup completo!");
+  Serial.flush();
 }
 
 void loopApp() {
@@ -438,6 +626,12 @@ void loopApp() {
   lastSampleMs = now;
 
   if (!sensorReady) {
+    if (now - lastSensorRetryMs >= kSensorRetryPeriodMs) {
+      lastSensorRetryMs = now;
+      Serial.println("Tentando reconectar sensor...");
+      Serial.flush();
+      sensorReady = accelerometer.begin();
+    }
     return;
   }
 
@@ -446,15 +640,76 @@ void loopApp() {
   float z = 0.0f;
   if (accelerometer.readAcceleration(x, y, z)) {
     addSample(x, y, z);
+    // Mostra dados a cada 50 amostras (1 segundo)
+    static uint32_t sampleCounter = 0;
+    if (++sampleCounter >= 50) {
+      sampleCounter = 0;
+      Serial.print("X=");
+      Serial.print(x, 3);
+      Serial.print(" Y=");
+      Serial.print(y, 3);
+      Serial.print(" Z=");
+      Serial.println(z, 3);
+      Serial.flush();
+    }
+  } else {
+    sensorReady = false;
+    lastSensorRetryMs = now;
+    Serial.println("ERRO leitura sensor");
+    Serial.flush();
   }
 }
 
 }  // namespace app
 
 void setup() {
+  // IMPORTANTE: Aguardar antes de inicializar Serial
+  delay(200);
+
+  // Primeira coisa: inicializar Serial para debug
+  Serial.begin(115200);
+  Serial.setDebugOutput(true);
+
+  // Aguarda USB CDC
+  delay(500);
+
+  // Envia caracteres simples primeiro
+  Serial.write('\n');
+  Serial.write('\n');
+  Serial.write('\n');
+  Serial.println("===================");
+  Serial.println("ESP32 INICIANDO");
+  Serial.println("===================");
+  Serial.flush();
+
   app::setupApp();
+
+  Serial.println("===================");
+  Serial.println("SETUP COMPLETO");
+  Serial.println("===================");
+  Serial.flush();
 }
 
 void loop() {
+  static unsigned long lastHeartbeat = 0;
+  static bool firstLoop = true;
+  static uint32_t loopCounter = 0;
+
+  if (firstLoop) {
+    Serial.println("\n>>> LOOP INICIADO <<<");
+    Serial.flush();
+    firstLoop = false;
+  }
+
+  unsigned long now = millis();
+  if (now - lastHeartbeat >= 3000) {
+    lastHeartbeat = now;
+    loopCounter++;
+    Serial.print("[");
+    Serial.print(loopCounter);
+    Serial.print("] ");
+    Serial.flush();
+  }
+
   app::loopApp();
 }
